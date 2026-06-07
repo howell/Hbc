@@ -211,6 +211,34 @@ test-suite eia-generalization-tests
   default-language: Haskell2010
   default-extensions: OverloadedStrings BangPatterns
 
+test-suite weekly-tests
+  type: exitcode-stdio-1.0
+  main-is: Hbc/Test/WeeklyTests.hs
+
+  build-depends:
+    hbc,
+    base >=4.7,
+    cassava >= 0.4.1.0,
+    vector,
+    containers,
+    text,
+    bytestring,
+    attoparsec,
+    transformers,
+    mtl >= 2.2.1,
+    blaze-builder,
+    async,
+    wreq,
+    lens,
+    HUnit,
+    test-framework,
+    test-framework-hunit
+
+  ghc-options: -Wall -fno-warn-unused-do-bind
+
+  default-language: Haskell2010
+  default-extensions: OverloadedStrings BangPatterns
+
 executable test-parsing
   -- .hs or .lhs file containing the Main module.
   main-is: Hbc/Test/HtmlParsingTest.hs
@@ -236,6 +264,29 @@ executable test-parsing
   default-extensions: OverloadedStrings BangPatterns
   ghc-options: -Wall -fno-warn-unused-do-bind -rtsopts
   
+executable run-weekly-local
+  main-is: run_weekly_local.hs
+
+  build-depends:
+    hbc,
+    base >=4.7,
+    cassava >= 0.4.1.0,
+    vector,
+    containers,
+    text,
+    bytestring,
+    attoparsec,
+    transformers,
+    mtl >= 2.2.1,
+    blaze-builder,
+    async,
+    wreq,
+    lens
+
+  default-language: Haskell2010
+  default-extensions: OverloadedStrings BangPatterns
+  ghc-options: -Wall -fno-warn-unused-do-bind -rtsopts
+
 executable test-excerpt
   main-is: test_excerpt.hs
   

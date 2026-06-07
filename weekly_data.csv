@@ -9,7 +9,7 @@ Description,Label,"Table #",Row
 "Weekly U.S. Ending Stocks of Oxygenates Fuel Ethanol  (Thousand Barrels)",W_EPOOXE_SAE_NUS_MBBL,1,9
 "Weekly U.S. Total Distillate Ending Stocks  (Thousand Barrels)",WDISTUS1,1,11
 "Weekly U.S. Finished Motor Gasoline Product Supplied  (Thousand Barrels per Day)",WGFUPUS2,1,52
-"Weekly U.S. Total Distillate Fuel Oil Product Supplied  (Thousand Barrels per Day)",WGFUPUS2,1,54
+"Weekly U.S. Total Distillate Fuel Oil Product Supplied  (Thousand Barrels per Day)",WDIUPUS2,1,54
 "Weekly U.S. Percent Utilization of Refinery Operable Capacity  (Percent)",WPULEUS3,2,20
 "Weekly U.S. Refinery and Blender Adjusted Net Production of Finished Motor Gasoline (Thousand Barrels per Day)",WGFRPUS2,9,65
 "Weekly U.S. Refinery and Blender Net Production of Finished Reformulated Motor Gasoline   (Thousand Barrels per Day)",WGRRPUS2,9,73
@@ -67,10 +67,10 @@ Description,Label,"Table #",Row
 "Weekly Gulf Coast (PADD 3) Oxy Plant Production of Oxygenates Fuel Ethanol  (Thousand Barrels per Day)",W_EPOOXE_YOP_R30_MBBLD,2,65
 "Weekly Rocky Mountain (PADD 4) Oxy Plant Production of Oxygenates Fuel Ethanol  (Thousand Barrels per Day)",W_EPOOXE_YOP_R40_MBBLD,2,66
 "Weekly West Coast (PADD 5) Oxy Plant Production of Oxygenates Fuel Ethanol  (Thousand Barrels per Day)",W_EPOOXE_YOP_R50_MBBLD,2,67
-"Weekly Fuel Ethanol Imports East Coast (PADD 1)",,9,448
-"Weekly Fuel Ethanol Imports Midwest (PADD 2)",,9,449
-"Weekly Fuel Ethanol Imports Gulf Coast (PADD 3)",,9,450
-"Weekly Fuel Ethanol Imports Rocky Mountain (PADD 4)",,9,451
-"Weekly Fuel Ethanol Imports West Coast (PADD 5)",,9,452
+"Weekly Fuel Ethanol Imports East Coast (PADD 1)",W_EPOOXE_IM0_R10-Z00_MBBLD,9,448
+"Weekly Fuel Ethanol Imports Midwest (PADD 2)",W_EPOOXE_IM0_R20-Z00_MBBLD,9,449
+"Weekly Fuel Ethanol Imports Gulf Coast (PADD 3)",W_EPOOXE_IM0_R30-Z00_MBBLD,9,450
+"Weekly Fuel Ethanol Imports Rocky Mountain (PADD 4)",W_EPOOXE_IM0_R40-Z00_MBBLD,9,451
+"Weekly Fuel Ethanol Imports West Coast (PADD 5)",W_EPOOXE_IM0_R50-Z00_MBBLD,9,452
 "Weekly U.S. Exports of Finished Motor Gasoline (Thousand Barrels per Day)",W_EPM0F_EEX_NUS-Z00_MBBLD,9,532
-"Fuel Ethanol Exports",,9,533
+"Fuel Ethanol Exports",W_EPOOXE_EEX_NUS-Z00_MBBLD,9,533

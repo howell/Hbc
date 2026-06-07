@@ -2,120 +2,93 @@
 {-# LANGUAGE OverloadedStrings #-}
 module Hbc.Weekly (
                    runBot
+                   -- exposed for testing
+                 , DataPoint(..)
+                 , SeriesMap
+                 , findHeaderIndex
+                 , buildSeriesMap
+                 , getResults
+                 , readDataPoint
+                 , valueColumn
+                 , sourcekeyColumn
                   ) where
 
 import Hbc.Scraper
-import Hbc.SimpleDate
 
-import Control.Applicative
-import Data.Ord (comparing)
-import Data.Maybe (fromMaybe)
-import Data.Monoid ((<>))
-import Data.String (fromString)
-import Data.Char (ord)
 import Control.Monad.Except
 
 import qualified Data.Vector as V
-import Data.Vector (Vector, (!), (!?))
+import Data.Vector (Vector, (!?))
 import qualified Data.Map.Strict as M
 import Data.Map.Strict (Map)
 
 import qualified Data.ByteString.Lazy as BL
 import Data.ByteString.Lazy (ByteString)
-import Data.Attoparsec.ByteString.Lazy
-import Data.Attoparsec.ByteString.Char8 (decimal)
 
-import Text.Read (readMaybe)
+-- As of June 10, 2026 EIA publishes the Weekly Petroleum Status Report as a
+-- single consolidated CSV instead of the old per-table files (table1.csv, ...).
+-- The file is one "long" table: a few preamble lines, a header row whose first
+-- cell is "stub_1", then one row per series. Each data row carries its EIA
+-- series id ("sourcekey") and the current report week's value, so we look data
+-- points up by sourcekey rather than by (table #, row index).
+--
+-- Test/sample URL: https://irtest.eia.gov/wpsr/wpsr.csv
+wpsrURL :: String
+wpsrURL = "https://ir.eia.gov/wpsr/wpsr.csv"
 
-data WeeklySpreadsheet = Table1
-                       | Table2
-                       | Table3
-                       | Table7
-                       | Table9 deriving (Eq, Ord, Show, Read)
+-- Column indices (0-based) within a data row of the consolidated file.
+--   0 stub_1, 1 stub_2, 2 current-week value, 3 prior week, 4 wow change,
+--   5 year-ago, 6 yoy change, 7 sourcekey, 8 sourcekey_desc, 9 units
+valueColumn, sourcekeyColumn :: Int
+valueColumn     = 2
+sourcekeyColumn = 7
 
-data DataPoint = DataPoint { sheet       :: !WeeklySpreadsheet,
-                             rowI        :: !Int,
-                             description :: !ByteString,
-                             code        :: !ByteString
+data DataPoint = DataPoint { dpSourcekey   :: !ByteString
+                           , dpDescription :: !ByteString
                            } deriving (Eq, Show)
 
-weeklyURLs :: [(WeeklySpreadsheet, String)]
-weeklyURLs = [
-               (Table1, "http://ir.eia.gov/wpsr/table1.csv")
-             , (Table2, "http://ir.eia.gov/wpsr/table2.csv")
-             , (Table3, "http://ir.eia.gov/wpsr/table3.csv")
-             , (Table7, "http://ir.eia.gov/wpsr/table7.csv")
-             , (Table9, "http://ir.eia.gov/wpsr/table9.csv")
-             ]
+type SeriesMap = Map ByteString (Vector ByteString)
 
-type LatestColumns = Map WeeklySpreadsheet (Vector ByteString)
+-- Locate the header row by its first cell ("stub_1"); robust to the number of
+-- preamble lines above it.
+findHeaderIndex :: CsvData -> Maybe Int
+findHeaderIndex = V.findIndex (\r -> (r !? 0) == Just "stub_1")
 
-getWeeklys :: GetData LatestColumns
-getWeeklys = M.mapWithKey getLatestColumn <$> getSpreadsheets weeklyURLs
+-- Build sourcekey -> row map from the data rows (everything below the header).
+buildSeriesMap :: CsvData -> SeriesMap
+buildSeriesMap = V.foldl' insertRow M.empty
   where
-      getLatestColumn :: WeeklySpreadsheet -> CsvData -> Vector ByteString
-      getLatestColumn Table1 !csv = let (a, b) = V.splitAt 20 csv in
-                                        latestC a <> latestC b
-      getLatestColumn _      !csv = latestC csv
-      latestC !csv = fmap (fromMaybe BL.empty . (!? latestI)) csv
-        where
-            !latestI = V.maxIndexBy (comparing parseDate) (csv ! 0)
-            !parseDate = maybeResult . parse parseSimpleDate
+    insertRow !acc !row = case row !? sourcekeyColumn of
+        Just k | not (BL.null k) -> M.insert k row acc
+        _                        -> acc
 
-getDataPoint :: LatestColumns -> DataPoint -> Maybe ByteString
-getDataPoint !cs !(DataPoint { sheet = s, rowI = i }) = do
-        !column <- M.lookup s cs
-        column !? i
+getResult :: SeriesMap -> DataPoint -> Either String ResultColumn
+getResult !m !d@(DataPoint { dpSourcekey = k, dpDescription = desc }) =
+    case M.lookup k m >>= (!? valueColumn) of
+        Just v  -> Right (ResultColumn k desc v)
+        Nothing -> Left ("Couldn't find data point: " ++ show d)
 
-getADate :: LatestColumns -> Maybe ByteString
-getADate !cs = getDate Table1 <|> getDate Table2 <|> getDate Table3 <|>
-              getDate Table7 <|> getDate Table9
-  where
-      getDate t = M.lookup t cs >>= (!? 0)
-
-getResult :: LatestColumns -> DataPoint -> Either String ResultColumn
-getResult !cs !d@(DataPoint { description = desc, code = c }) =
-        maybe err ok $ getDataPoint cs d
-  where
-      !err = Left $ "Couldn't find data point: " ++ show d
-      !ok  = Right . ResultColumn c desc
-
-getResults :: LatestColumns -> [DataPoint] -> Either String [ResultColumn]
-getResults !cols = sequence . fmap (getResult cols)
+getResults :: SeriesMap -> [DataPoint] -> Either String [ResultColumn]
+getResults !m = mapM (getResult m)
 
 runBot :: FilePath -> GetData ()
 runBot fpath = do
         !dataPoints <- readDataPoints "weekly_data.csv" readDataPoint
-        !r <- getWeeklys
-        !date <- maybe (throwError "Could not find date") return $ getADate r
-        !result <- exceptT $ getResults' dataPoints r
-        let !out = BL.intercalate "\n" $ getOutRows date result
-        liftIO $ BL.writeFile fpath out
-  where
-      getResults' = flip getResults
+        !raw        <- getURL wpsrURL
+        !csv        <- decode raw
+        !hdrIdx     <- maybe (throwError "Could not find header row (stub_1)")
+                             return (findHeaderIndex csv)
+        !date       <- maybe (throwError "Could not find date")
+                             return (csv !? hdrIdx >>= (!? valueColumn))
+        let !seriesMap = buildSeriesMap (V.drop (hdrIdx + 1) csv)
+        !result     <- exceptT (getResults seriesMap dataPoints)
+        let !out = BL.intercalate "\n" (getOutRows date result)
+        liftIO (BL.writeFile fpath out)
 
-headers :: Vector ByteString
-headers = V.fromList ["Description", "Label", "Table #", "Row"]
-
-writeWeeklyDataPoints :: FilePath -> [DataPoint] -> IO ()
-writeWeeklyDataPoints fp dps = writeDataPoints fp headers dps writeDataPoint
-
-writeDataPoint :: DataPoint -> Vector ByteString
-writeDataPoint (DataPoint tbl rowI0 desc label) =
-  V.fromList $ [desc, label, table, rowI]
-  where
-    table = fromString [last $ show tbl]
-    rowI  = fromString $ show $ rowI0 + 1
-
+-- Config row: Description, Label(=sourcekey), [Table #], [Row].
+-- The old Table #/Row columns are ignored; only Description + sourcekey are used.
 readDataPoint :: Vector ByteString -> Maybe DataPoint
-readDataPoint csv = do
-  desc <- csv !? 0
-  label <- csv !? 1
-  tableNoRaw <- csv !? 2
-  tableNo <- maybeResult $ parse decimal tableNoRaw :: Maybe Int
-  table <- (readMaybe $ "Table" ++ (show tableNo)) :: Maybe WeeklySpreadsheet
-  rowNoRaw <- csv !? 3
-  rowNo <- maybeResult $ parse decimal rowNoRaw
-  let rowNoZeroBased = rowNo - 1
-  return $ DataPoint table rowNoZeroBased desc label
-
+readDataPoint row = do
+        desc <- row !? 0
+        key  <- row !? 1
+        return (DataPoint key desc)
