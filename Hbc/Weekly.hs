@@ -2,20 +2,30 @@
 {-# LANGUAGE OverloadedStrings #-}
 module Hbc.Weekly (
                    runBot
+                 , productionBaseURL
+                 , testBaseURL
+                 , wpsrFiles
+                 , renderWeekly
                    -- exposed for testing
                  , DataPoint(..)
+                 , Observation(..)
                  , SeriesMap
-                 , findHeaderIndex
                  , buildSeriesMap
                  , getResults
+                 , reportDate
+                 , formatDate
+                 , formatValue
                  , readDataPoint
-                 , valueColumn
-                 , sourcekeyColumn
                   ) where
 
 import Hbc.Scraper
 
 import Control.Monad.Except
+import Data.Char (toLower)
+import Data.List (intercalate, nub)
+import Data.Maybe (fromMaybe)
+import Data.String (fromString)
+import Text.Printf (printf)
 
 import qualified Data.Vector as V
 import Data.Vector (Vector, (!?))
@@ -23,70 +33,133 @@ import qualified Data.Map.Strict as M
 import Data.Map.Strict (Map)
 
 import qualified Data.ByteString.Lazy as BL
+import qualified Data.ByteString.Lazy.Char8 as BLC
 import Data.ByteString.Lazy (ByteString)
+import Data.Attoparsec.ByteString.Lazy (parse, maybeResult, endOfInput)
+import Data.Attoparsec.ByteString.Char8 (Parser, decimal, double, char)
 
--- As of June 10, 2026 EIA publishes the Weekly Petroleum Status Report as a
--- single consolidated CSV instead of the old per-table files (table1.csv, ...).
--- The file is one "long" table: a few preamble lines, a header row whose first
--- cell is "stub_1", then one row per series. Each data row carries its EIA
--- series id ("sourcekey") and the current report week's value, so we look data
--- points up by sourcekey rather than by (table #, row index).
+-- EIA's modernized Weekly Petroleum Status Report replaces the legacy
+-- table1..9.csv files with "long" CSVs holding one row per (series, frequency):
 --
--- Test/sample URL: https://irtest.eia.gov/wpsr/wpsr.csv
-wpsrURL :: String
-wpsrURL = "https://ir.eia.gov/wpsr/wpsr.csv"
+--   Release_Date,Date,Description,Sourcekey,Frequency,Value,Units,Suppression_Flag
+--   2026-12-02,2026-11-27,Weekly U.S. Field Production ...,WCRFPUS2,Weekly,14088.0,thousand barrels per day,
+--
+-- In production from December 9, 2026; the only format from January 13, 2027.
+-- psw02.2.csv (Table 2: every series, by region) has all configured series
+-- except U.S. Renewable Fuels/Oxygenate Plant production
+-- (W_EPOOXR_YPT_NUS_MBBLD), which is only in psw01.2.csv (Table 1). Both are
+-- fetched; earlier files in 'wpsrFiles' win when a series is in more than one.
+productionBaseURL :: String
+productionBaseURL = "https://ir.eia.gov/wpsr"
 
--- Column indices (0-based) within a data row of the consolidated file.
---   0 stub_1, 1 stub_2, 2 current-week value, 3 prior week, 4 wow change,
---   5 year-ago, 6 yoy change, 7 sourcekey, 8 sourcekey_desc, 9 units
-valueColumn, sourcekeyColumn :: Int
-valueColumn     = 2
-sourcekeyColumn = 7
+-- EIA's test site; serves files only during announced test windows.
+testBaseURL :: String
+testBaseURL = "https://irtest.eia.gov/wpsr"
+
+wpsrFiles :: [FilePath]
+wpsrFiles = ["psw02.2.csv", "psw01.2.csv"]
 
 data DataPoint = DataPoint { dpSourcekey   :: !ByteString
                            , dpDescription :: !ByteString
                            } deriving (Eq, Show)
 
-type SeriesMap = Map ByteString (Vector ByteString)
+-- One series' current-week ("Weekly" frequency) row.
+data Observation = Observation { obsDate  :: !ByteString  -- week ending, yyyy-mm-dd
+                               , obsValue :: !ByteString
+                               , obsUnits :: !ByteString
+                               , obsFlag  :: !ByteString  -- Suppression_Flag
+                               } deriving (Eq, Show)
 
--- Locate the header row by its first cell ("stub_1"); robust to the number of
--- preamble lines above it.
-findHeaderIndex :: CsvData -> Maybe Int
-findHeaderIndex = V.findIndex (\r -> (r !? 0) == Just "stub_1")
+type SeriesMap = Map ByteString Observation
 
--- Build sourcekey -> row map from the data rows (everything below the header).
-buildSeriesMap :: CsvData -> SeriesMap
-buildSeriesMap = V.foldl' insertRow M.empty
-  where
-    insertRow !acc !row = case row !? sourcekeyColumn of
-        Just k | not (BL.null k) -> M.insert k row acc
-        _                        -> acc
+-- Index a file's Weekly rows by sourcekey. Columns are found by header name,
+-- so a reordering (or added columns) on EIA's side doesn't break the lookup.
+buildSeriesMap :: CsvData -> Either String SeriesMap
+buildSeriesMap csv = do
+        hdr    <- maybe (Left "file is empty") Right (csv !? 0)
+        let col name = maybe (Left ("no " ++ show name ++ " column in header"))
+                             Right (V.elemIndex name hdr)
+        iDate  <- col "Date"
+        iKey   <- col "Sourcekey"
+        iFreq  <- col "Frequency"
+        iValue <- col "Value"
+        iUnits <- col "Units"
+        let iFlag   = V.elemIndex "Suppression_Flag" hdr
+            field i r = fromMaybe BL.empty (r !? i)
+            obs r = Observation (field iDate r) (field iValue r) (field iUnits r)
+                                (maybe BL.empty (`field` r) iFlag)
+        return $ M.fromList [ (field iKey r, obs r)
+                            | r <- V.toList (V.drop 1 csv)
+                            , field iFreq r == "Weekly"
+                            , not (BL.null (field iKey r)) ]
 
-getResult :: SeriesMap -> DataPoint -> Either String ResultColumn
-getResult !m !d@(DataPoint { dpSourcekey = k, dpDescription = desc }) =
-    case M.lookup k m >>= (!? valueColumn) of
-        Just v  -> Right (ResultColumn k desc v)
-        Nothing -> Left ("Couldn't find data point: " ++ show d)
-
+-- All configured series must be present; report every missing one at once.
 getResults :: SeriesMap -> [DataPoint] -> Either String [ResultColumn]
-getResults !m = mapM (getResult m)
+getResults m dps = case [ d | d <- dps, M.notMember (dpSourcekey d) m ] of
+        []      -> Right [ ResultColumn k desc (formatValue o)
+                         | DataPoint k desc <- dps, Just o <- [M.lookup k m] ]
+        missing -> Left ("Series not found in EIA files: " ++
+                         intercalate ", " (nub (map (BLC.unpack . dpSourcekey) missing)))
 
-runBot :: FilePath -> GetData ()
-runBot fpath = do
+-- The single week-ending date shared by every configured series, as m/d/yy.
+-- Refuses to mix weeks (e.g. one file already updated, the other not).
+reportDate :: SeriesMap -> [DataPoint] -> Either String ByteString
+reportDate m dps = case nub [ obsDate o | d <- dps, Just o <- [M.lookup (dpSourcekey d) m] ] of
+        [d] -> maybe (Left ("Unrecognized date: " ++ show d)) Right (formatDate d)
+        []  -> Left "No data points configured"
+        ds  -> Left ("Series are from different weeks: " ++ show ds)
+
+-- "2026-11-27" -> "11/27/26", the date style of the legacy files.
+formatDate :: ByteString -> Maybe ByteString
+formatDate s = do
+        (y, mo, d) <- maybeResult (parse ymd s)
+        return (fromString (printf "%d/%d/%02d" mo d (y `mod` 100 :: Int)))
+  where
+    ymd :: Parser (Int, Int, Int)
+    ymd = (,,) <$> decimal <* char '-' <*> decimal <* char '-' <*> decimal <* endOfInput
+
+-- Render a value the way the legacy table*.csv files (and so earlier bot
+-- output) did: stocks in million barrels to 3 decimals, percentages to 1
+-- decimal, rates (thousand barrels per day) as whole numbers with thousands
+-- separators. A non-numeric value is passed through; an empty one becomes
+-- its suppression flag, if any.
+formatValue :: Observation -> ByteString
+formatValue o = case maybeResult (parse (double <* endOfInput) (obsValue o)) of
+        Nothing | BL.null (obsValue o) -> obsFlag o
+                | otherwise            -> obsValue o
+        Just v  -> fromString $ case map toLower (BLC.unpack (obsUnits o)) of
+            "thousand barrels" -> printf "%.3f" (v / 1000)
+            "percent"          -> printf "%.1f" v
+            _                  -> withCommas (round v)
+
+withCommas :: Integer -> String
+withCommas n
+        | n < 0     = '-' : withCommas (negate n)
+        | otherwise = reverse (intercalate "," (groupsOf3 (reverse (show n))))
+  where
+    groupsOf3 [] = []
+    groupsOf3 s  = let (a, b) = splitAt 3 s in a : groupsOf3 b
+
+-- Pure core: config + named, decoded files (in priority order) -> output CSV.
+renderWeekly :: [DataPoint] -> [(FilePath, CsvData)] -> Either String ByteString
+renderWeekly dps files = do
+        maps   <- forM files $ \(name, csv) ->
+                      either (\e -> Left (name ++ ": " ++ e)) Right (buildSeriesMap csv)
+        let !m = M.unions maps
+        result <- getResults m dps
+        date   <- reportDate m dps
+        return (BL.intercalate "\n" (getOutRows date result))
+
+runBot :: String -> FilePath -> GetData ()
+runBot baseURL fpath = do
         !dataPoints <- readDataPoints "weekly_data.csv" readDataPoint
-        !raw        <- getURL wpsrURL
-        !csv        <- decode raw
-        !hdrIdx     <- maybe (throwError "Could not find header row (stub_1)")
-                             return (findHeaderIndex csv)
-        !date       <- maybe (throwError "Could not find date")
-                             return (csv !? hdrIdx >>= (!? valueColumn))
-        let !seriesMap = buildSeriesMap (V.drop (hdrIdx + 1) csv)
-        !result     <- exceptT (getResults seriesMap dataPoints)
-        let !out = BL.intercalate "\n" (getOutRows date result)
+        !sheets     <- getSpreadsheets [ (f, baseURL ++ "/" ++ f) | f <- wpsrFiles ]
+        let named = [ (f, csv) | f <- wpsrFiles, Just csv <- [M.lookup f sheets] ]
+        !out        <- exceptT (renderWeekly dataPoints named)
         liftIO (BL.writeFile fpath out)
 
 -- Config row: Description, Label(=sourcekey), [Table #], [Row].
--- The old Table #/Row columns are ignored; only Description + sourcekey are used.
+-- The legacy Table #/Row columns are ignored; only Description + sourcekey are used.
 readDataPoint :: Vector ByteString -> Maybe DataPoint
 readDataPoint row = do
         desc <- row !? 0

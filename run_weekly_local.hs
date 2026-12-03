@@ -1,11 +1,12 @@
-import Hbc.Scraper (decode, readDataPoints, getOutRows, GetData, exceptT)
+-- Run the weekly bot against locally saved EIA files (psw02.2.csv,
+-- psw01.2.csv in the current directory) and print the output CSV.
+import Hbc.Scraper (decode, readDataPoints, GetData, exceptT)
 import Hbc.Weekly
 
-import Control.Monad.Except (runExceptT, throwError)
+import Control.Monad (forM)
+import Control.Monad.Except (runExceptT)
 import Control.Monad.IO.Class (liftIO)
 import qualified Data.ByteString.Lazy as BL
-import qualified Data.Vector as V
-import Data.Vector ((!?))
 
 main :: IO ()
 main = do
@@ -16,11 +17,10 @@ main = do
 
 run :: GetData ()
 run = do
-    raw     <- liftIO (BL.readFile "wpsr.csv")
-    csv     <- decode raw
-    hdrIdx  <- maybe (throwError "no stub_1 header row") return (findHeaderIndex csv)
-    date    <- maybe (throwError "no date in header") return (csv !? hdrIdx >>= (!? valueColumn))
-    let m = buildSeriesMap (V.drop (hdrIdx + 1) csv)
-    dps     <- readDataPoints "weekly_data.csv" readDataPoint
-    results <- exceptT (getResults m dps)
-    liftIO (BL.putStr (BL.intercalate "\n" (getOutRows date results)))
+    files <- forM wpsrFiles $ \f -> do
+        raw <- liftIO (BL.readFile f)
+        csv <- decode raw
+        return (f, csv)
+    dps <- readDataPoints "weekly_data.csv" readDataPoint
+    out <- exceptT (renderWeekly dps files)
+    liftIO (BL.putStr out)

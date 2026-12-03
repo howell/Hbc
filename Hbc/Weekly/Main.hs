@@ -1,13 +1,8 @@
+-- Production build: EIA's live release site.
 module Main (main) where
 
-import Hbc.Weekly
-
-import Control.Monad.Except
+import Hbc.Weekly (productionBaseURL)
+import Hbc.Weekly.Run (weeklyMain)
 
 main :: IO ()
-main = do
-        result <- runExceptT $ runBot "0 Weekly Bot Output.csv"
-        case result of
-            Left e  -> putStrLn $ "Error: " ++ e
-            _       -> putStrLn "Success!"
-
+main = weeklyMain productionBaseURL "0 Weekly Bot Output.csv"

@@ -7,67 +7,121 @@ import Hbc.Weekly
 import Control.Monad.Except (runExceptT)
 import qualified Data.ByteString.Lazy as BL
 import Data.ByteString.Lazy (ByteString)
-import qualified Data.Vector as V
-import Data.Vector ((!?))
+import Data.List (isInfixOf)
 import qualified Data.Map.Strict as M
 
 import Test.Framework (defaultMain, Test)
 import Test.Framework.Providers.HUnit (testCase)
 import Test.HUnit (Assertion, assertFailure, assertBool, (@?=))
 
--- The consolidated WPSR sample (week ending 5/15/2026), saved at the project root.
-fixture :: FilePath
-fixture = "wpsr.csv"
+-- Fixtures, saved at the project root from EIA's test release
+-- (https://irtest.eia.gov/wpsr, week ending 11/27/2026):
+--   psw02.2.csv, psw01.2.csv       the modernized files the bot reads
+--   weekly_expected_2026-11-27.csv expected bot output, built independently
+--                                  from the legacy table*.csv files in that
+--                                  release's wpsr_legacy.zip
+golden :: FilePath
+golden = "weekly_expected_2026-11-27.csv"
 
-loadCsv :: IO CsvData
-loadCsv = do
-    raw <- BL.readFile fixture
+loadCsv :: FilePath -> IO CsvData
+loadCsv fp = do
+    raw <- BL.readFile fp
     res <- runExceptT (decode raw)
-    case res of
-        Left e    -> error ("Failed to decode " ++ fixture ++ ": " ++ e)
-        Right csv -> return csv
+    either (\e -> error ("Failed to decode " ++ fp ++ ": " ++ e)) return res
+
+loadFiles :: IO [(FilePath, CsvData)]
+loadFiles = mapM (\f -> (,) f <$> loadCsv f) wpsrFiles
+
+loadConfig :: IO [DataPoint]
+loadConfig = do
+    res <- runExceptT (readDataPoints "weekly_data.csv" readDataPoint)
+    either (\e -> error ("config parse failed: " ++ e)) return res
 
 main :: IO ()
 main = defaultMain tests
 
 tests :: [Test]
 tests =
-    [ testCase "header row located by stub_1"   testHeaderFound
-    , testCase "report week date in header"      testDate
-    , testCase "known sourcekeys -> values"      testValues
-    , testCase "config parses into data points"  testConfigParses
+    [ testCase "output matches legacy tables (golden)" testGolden
+    , testCase "only Weekly rows are indexed"           testWeeklyOnly
+    , testCase "missing series are all reported"        testMissing
+    , testCase "mixed report weeks are rejected"        testMixedWeeks
+    , testCase "missing header column is reported"      testBadHeader
+    , testCase "dates formatted m/d/yy"                 testFormatDate
+    , testCase "values formatted like legacy tables"    testFormatValue
+    , testCase "config parses into 75 data points"      testConfigParses
     ]
 
-testHeaderFound :: Assertion
-testHeaderFound = do
-    csv <- loadCsv
-    case findHeaderIndex csv of
-        Nothing -> assertFailure "no header row whose first cell is stub_1"
-        Just i  -> assertBool "header index is non-negative" (i >= 0)
+testGolden :: Assertion
+testGolden = do
+    files    <- loadFiles
+    dps      <- loadConfig
+    expected <- BL.readFile golden
+    case renderWeekly dps files of
+        Left e    -> assertFailure e
+        Right out -> out @?= expected
 
-testDate :: Assertion
-testDate = do
-    csv <- loadCsv
-    case findHeaderIndex csv of
-        Nothing -> assertFailure "no header row"
-        Just i  -> (csv !? i >>= (!? valueColumn)) @?= Just "5/15/26"
+testWeeklyOnly :: Assertion
+testWeeklyOnly = do
+    csv <- loadCsv "psw02.2.csv"
+    case buildSeriesMap csv of
+        Left e  -> assertFailure e
+        Right m -> do
+            -- The file also carries a 4-Week row (14050.0) for this series.
+            fmap obsValue (M.lookup "WCRFPUS2" m) @?= Just "14088.0"
+            fmap obsDate  (M.lookup "WCRFPUS2" m) @?= Just "2026-11-27"
 
-testValues :: Assertion
-testValues = do
-    csv <- loadCsv
-    case findHeaderIndex csv of
-        Nothing -> assertFailure "no header row"
-        Just i  -> do
-            let m = buildSeriesMap (V.drop (i + 1) csv)
-                look :: ByteString -> Maybe ByteString
-                look k = M.lookup k m >>= (!? valueColumn)
-            look "WCRFPUS2" @?= Just "13,702"   -- U.S. crude field production
-            look "WCRRIUS2" @?= Just "16,319"   -- crude oil inputs to refineries
-            look "WPULEUS3" @?= Just "91.6"     -- refinery % utilization
+testMissing :: Assertion
+testMissing = do
+    files <- loadFiles
+    let dps = [ DataPoint "WCRFPUS2" "ok", DataPoint "NOPE_1" "x", DataPoint "NOPE_2" "y" ]
+    case renderWeekly dps files of
+        Right _ -> assertFailure "expected an error for unknown series"
+        Left e  -> assertBool e ("NOPE_1" `isInfixOf` e && "NOPE_2" `isInfixOf` e)
+
+testMixedWeeks :: Assertion
+testMixedWeeks = do
+    let m = M.fromList [ ("A", Observation "2026-11-27" "1.0" "percent" "")
+                       , ("B", Observation "2026-11-20" "1.0" "percent" "") ]
+    case reportDate m [DataPoint "A" "a", DataPoint "B" "b"] of
+        Right d -> assertFailure ("expected an error, got " ++ show d)
+        Left _  -> return ()
+
+testBadHeader :: Assertion
+testBadHeader = do
+    csv <- either error id <$> runExceptT (decode "Date,Key,Value\n2026-11-27,X,1.0\n")
+    case buildSeriesMap csv of
+        Right _ -> assertFailure "expected an error for a missing Sourcekey column"
+        Left e  -> assertBool e ("Sourcekey" `isInfixOf` e)
+
+testFormatDate :: Assertion
+testFormatDate = do
+    formatDate "2026-11-27" @?= Just "11/27/26"
+    formatDate "2027-01-06" @?= Just "1/6/27"
+    formatDate "2026-11-27x" @?= Nothing
+    formatDate "11/27/26"   @?= Nothing
+
+testFormatValue :: Assertion
+testFormatValue = do
+    let fv :: ByteString -> ByteString -> ByteString -> ByteString
+        fv v u flag = formatValue (Observation "2026-11-27" v u flag)
+        kbd = "thousand barrels per day"
+    fv "17405.0"   kbd "" @?= "17,405"
+    fv "492.0"     kbd "" @?= "492"
+    fv "0.0"       kbd "" @?= "0"
+    fv "-98.0"     kbd "" @?= "-98"
+    fv "-4241.0"   kbd "" @?= "-4,241"
+    fv "1234567.0" kbd "" @?= "1,234,567"
+    fv "18431.0" "thousand barrels per calendar day" "" @?= "18,431"
+    fv "422194.0"  "thousand barrels" "" @?= "422.194"
+    fv "339.0"     "thousand barrels" "" @?= "0.339"
+    fv "218820.0"  "thousand barrels" "" @?= "218.820"
+    fv "97.8"      "percent" "" @?= "97.8"
+    fv "90.0"      "percent" "" @?= "90.0"
+    fv ""          kbd "W"    @?= "W"
+    fv "NA"        kbd ""     @?= "NA"
 
 testConfigParses :: Assertion
 testConfigParses = do
-    res <- runExceptT (readDataPoints "weekly_data.csv" readDataPoint)
-    case res of
-        Left e   -> assertFailure ("config parse failed: " ++ e)
-        Right ds -> assertBool "at least 70 data points parsed" (length ds >= 70)
+    dps <- loadConfig
+    length dps @?= 75
