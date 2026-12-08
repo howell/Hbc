@@ -140,23 +140,29 @@ withCommas n
     groupsOf3 [] = []
     groupsOf3 s  = let (a, b) = splitAt 3 s in a : groupsOf3 b
 
--- Pure core: config + named, decoded files (in priority order) -> output CSV.
-renderWeekly :: [DataPoint] -> [(FilePath, CsvData)] -> Either String ByteString
-renderWeekly dps files = do
+-- Pure core: config + named, decoded files (in priority order) ->
+-- (report week as m/d/yy, output CSV).
+weeklyReport :: [DataPoint] -> [(FilePath, CsvData)] -> Either String (ByteString, ByteString)
+weeklyReport dps files = do
         maps   <- forM files $ \(name, csv) ->
                       either (\e -> Left (name ++ ": " ++ e)) Right (buildSeriesMap csv)
         let !m = M.unions maps
         result <- getResults m dps
         date   <- reportDate m dps
-        return (BL.intercalate "\n" (getOutRows date result))
+        return (date, BL.intercalate "\n" (getOutRows date result))
 
-runBot :: String -> FilePath -> GetData ()
+renderWeekly :: [DataPoint] -> [(FilePath, CsvData)] -> Either String ByteString
+renderWeekly dps files = snd <$> weeklyReport dps files
+
+-- Fetch, write the output CSV to fpath, and return the report week (m/d/yy).
+runBot :: String -> FilePath -> GetData ByteString
 runBot baseURL fpath = do
-        !dataPoints <- readDataPoints "weekly_data.csv" readDataPoint
-        !sheets     <- getSpreadsheets [ (f, baseURL ++ "/" ++ f) | f <- wpsrFiles ]
+        !dataPoints   <- readDataPoints "weekly_data.csv" readDataPoint
+        !sheets       <- getSpreadsheets [ (f, baseURL ++ "/" ++ f) | f <- wpsrFiles ]
         let named = [ (f, csv) | f <- wpsrFiles, Just csv <- [M.lookup f sheets] ]
-        !out        <- exceptT (renderWeekly dataPoints named)
+        (!date, !out) <- exceptT (weeklyReport dataPoints named)
         liftIO (BL.writeFile fpath out)
+        return date
 
 -- Config row: Description, Label(=sourcekey), [Table #], [Row].
 -- The legacy Table #/Row columns are ignored; only Description + sourcekey are used.

@@ -67,6 +67,9 @@ library
     async,
     wreq,
     http-client,
+    time,
+    directory,
+    filepath,
     lens,
     tagsoup
 
@@ -102,6 +105,9 @@ executable weekly
     async,
     wreq,
     http-client,
+    time,
+    directory,
+    filepath,
     lens
 
   -- Directories containing source files.
@@ -143,6 +149,9 @@ executable weekly-test
     async,
     wreq,
     http-client,
+    time,
+    directory,
+    filepath,
     lens
 
   -- Directories containing source files.
