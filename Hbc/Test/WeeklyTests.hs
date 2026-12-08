@@ -1,7 +1,7 @@
 {-# LANGUAGE OverloadedStrings #-}
 module Main (main) where
 
-import Hbc.Scraper (decode, CsvData, readDataPoints)
+import Hbc.Scraper (decode, CsvData)
 import Hbc.Weekly
 
 import Control.Monad.Except (runExceptT)
@@ -34,7 +34,7 @@ loadFiles = mapM (\f -> (,) f <$> loadCsv f) wpsrFiles
 
 loadConfig :: IO [DataPoint]
 loadConfig = do
-    res <- runExceptT (readDataPoints "weekly_data.csv" readDataPoint)
+    res <- runExceptT (readConfig "weekly_data.csv")
     either (\e -> error ("config parse failed: " ++ e)) return res
 
 main :: IO ()
@@ -50,6 +50,7 @@ tests =
     , testCase "dates formatted m/d/yy"                 testFormatDate
     , testCase "values formatted like legacy tables"    testFormatValue
     , testCase "config parses into 75 data points"      testConfigParses
+    , testCase "config rows without a Label are named"  testBlankLabels
     ]
 
 testGolden :: Assertion
@@ -125,3 +126,27 @@ testConfigParses :: Assertion
 testConfigParses = do
     dps <- loadConfig
     length dps @?= 75
+
+testBlankLabels :: Assertion
+testBlankLabels = do
+    let config = BL.intercalate "\n"
+            [ "Description,Label,\"Table #\",Row"
+            , "\"Crude production, U.S.\",WCRFPUS2,1,22"   -- line 2: fine
+            , "Ethanol imports PADD 1,,9,448"              -- line 3: blank Label
+            , "Spaces only,  ,9,449"                       -- line 4: blank Label
+            , "Description and nothing else"               -- line 5: no Label column
+            , ",,,"                                        -- line 6: empty row
+            ]
+    csv <- either error id <$> runExceptT (decode config)
+    case parseConfig csv of
+        Right dps -> assertFailure ("expected an error, got " ++ show dps)
+        Left e    -> do
+            assertBool e ("4 rows have no Label" `isInfixOf` e)
+            assertBool e ("line 3: Ethanol imports PADD 1" `isInfixOf` e)
+            assertBool e ("line 4: Spaces only" `isInfixOf` e)
+            assertBool e ("line 5: Description and nothing else" `isInfixOf` e)
+            assertBool e ("line 6: (empty row; delete it)" `isInfixOf` e)
+            assertBool e (not ("line 2" `isInfixOf` e))
+    -- With every Label present the same shape parses.
+    ok <- either error id <$> runExceptT (decode "Description,Label\nA,WCRFPUS2\nB,WCRRIUS2\n")
+    parseConfig ok @?= Right [DataPoint "WCRFPUS2" "A", DataPoint "WCRRIUS2" "B"]

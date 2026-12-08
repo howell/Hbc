@@ -15,20 +15,21 @@ module Hbc.Weekly (
                  , reportDate
                  , formatDate
                  , formatValue
-                 , readDataPoint
+                 , readConfig
+                 , parseConfig
                   ) where
 
 import Hbc.Scraper
 
 import Control.Monad.Except
-import Data.Char (toLower)
+import Data.Char (isSpace, toLower)
 import Data.List (intercalate, nub)
 import Data.Maybe (fromMaybe)
 import Data.String (fromString)
 import Text.Printf (printf)
 
 import qualified Data.Vector as V
-import Data.Vector (Vector, (!?))
+import Data.Vector ((!?))
 import qualified Data.Map.Strict as M
 import Data.Map.Strict (Map)
 
@@ -157,17 +158,39 @@ renderWeekly dps files = snd <$> weeklyReport dps files
 -- Fetch, write the output CSV to fpath, and return the report week (m/d/yy).
 runBot :: String -> FilePath -> GetData ByteString
 runBot baseURL fpath = do
-        !dataPoints   <- readDataPoints "weekly_data.csv" readDataPoint
+        !dataPoints   <- readConfig "weekly_data.csv"
         !sheets       <- getSpreadsheets [ (f, baseURL ++ "/" ++ f) | f <- wpsrFiles ]
         let named = [ (f, csv) | f <- wpsrFiles, Just csv <- [M.lookup f sheets] ]
         (!date, !out) <- exceptT (weeklyReport dataPoints named)
         liftIO (BL.writeFile fpath out)
         return date
 
--- Config row: Description, Label(=sourcekey), [Table #], [Row].
+-- Read the config file: Description, Label(=sourcekey), [Table #], [Row].
 -- The legacy Table #/Row columns are ignored; only Description + sourcekey are used.
-readDataPoint :: Vector ByteString -> Maybe DataPoint
-readDataPoint row = do
-        desc <- row !? 0
-        key  <- row !? 1
-        return (DataPoint key desc)
+readConfig :: FilePath -> GetData [DataPoint]
+readConfig fp = do
+        raw <- liftIO (BL.readFile fp)
+        csv <- decode raw
+        exceptT (either (\e -> Left (fp ++ ": " ++ e)) Right (parseConfig csv))
+
+-- The decoded config, header row included. Every row needs a Label, since
+-- that is what its series is looked up by. Rows without one are named by
+-- line: a blank cell is easy to miss when comparing two files by eye, and
+-- older copies of weekly_data.csv (from the table/row-based bot) have several.
+-- Lines are counted in CSV records, which is the file's line number unless
+-- the file contains completely blank lines.
+parseConfig :: CsvData -> Either String [DataPoint]
+parseConfig csv = case [ complaint n row | (n, row) <- rows, isBlank (label row) ] of
+        []  -> Right [ DataPoint (label row) (desc row) | (_, row) <- rows ]
+        bad -> Left (intercalate "\n" (summary (length bad) : bad))
+  where
+    rows      = zip [2 :: Int ..] (drop 1 (V.toList csv))
+    desc row  = fromMaybe BL.empty (row !? 0)
+    label row = fromMaybe BL.empty (row !? 1)
+    isBlank   = BLC.all isSpace
+    summary n = (if n == 1 then "1 row has" else show n ++ " rows have")
+                ++ " no Label (the EIA series code, 2nd column):"
+    complaint n row
+        | V.all isBlank row = line n ++ "(empty row; delete it)"
+        | otherwise         = line n ++ BLC.unpack (desc row)
+    line n = "    line " ++ show n ++ ": "

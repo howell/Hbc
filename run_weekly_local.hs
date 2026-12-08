@@ -1,6 +1,6 @@
 -- Run the weekly bot against locally saved EIA files (psw02.2.csv,
 -- psw01.2.csv in the current directory) and print the output CSV.
-import Hbc.Scraper (decode, readDataPoints, GetData, exceptT)
+import Hbc.Scraper (decode, GetData, exceptT)
 import Hbc.Weekly
 
 import Control.Monad (forM)
@@ -21,6 +21,6 @@ run = do
         raw <- liftIO (BL.readFile f)
         csv <- decode raw
         return (f, csv)
-    dps <- readDataPoints "weekly_data.csv" readDataPoint
+    dps <- readConfig "weekly_data.csv"
     out <- exceptT (renderWeekly dps files)
     liftIO (BL.putStr out)
